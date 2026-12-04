@@ -1,91 +1,76 @@
 <p align="center">
-  <img src="assets/logo.png" width="280" alt="Mini Web Security Scanner Logo">
+  <img src="assets/logo.png" width="280" alt="Mini Web Security Scanner">
 </p>
 
-# Mini Web Security Scanner
+<h1 align="center">Mini Web Security Scanner</h1>
 
-A lightweight Python-based CLI tool designed to perform basic web security checks such as:
-- Security header analysis
-- Heuristic reflected XSS detection
-- Heuristic error-based SQL Injection detection
-- Sensitive file and endpoint exposure checks
+<p align="center">
+The first ten minutes on a target: throw a URL at it and get back the
+low-hanging issues you'd otherwise check by hand.
+</p>
 
-This project was built as a practical demonstration of fundamental web application security testing techniques.
-
----
-# ⚠️ Disclaimer
-
-This tool is intended for **authorized security testing and educational purposes only**.
-The findings produced are heuristic-based and must always be manually validated by a security professional.
-The author assumes no responsibility for misuse.
-
----
-# 🎯 Project Goals
-
-The main objectives of this project are:
-- Demonstrate core web application security testing logic
-- Build a clean, structured CLI security tool
-- Produce structured JSON-based reports
-- Showcase practical offensive security skills in a minimal codebase
-- Provide a foundation for future improvements
-
----
-# 🧠 What This Scanner Does
-
-# 1️⃣ Security Header Analysis
-
-Checks for missing or weak HTTP security headers:
-- Content-Security-Policy
-- X-Content-Type-Options
-- X-Frame-Options
-- Referrer-Policy
-- Permissions-Policy
-- Strict-Transport-Security (HTTPS only)
-
-Missing headers are reported as misconfiguration findings.
+<p align="center">
+<img alt="python" src="https://img.shields.io/badge/python-3.8%2B-blue">
+<img alt="deps" src="https://img.shields.io/badge/dependencies-none-success">
+<img alt="tests" src="https://img.shields.io/badge/tests-11%20passing-success">
+<img alt="license" src="https://img.shields.io/badge/license-MIT-lightgrey">
+</p>
 
 ---
 
-# 2️⃣ Reflected XSS (Heuristic Detection)
+It runs on nothing but Python 3. It doesn't crawl, it doesn't try to be Burp,
+and every result is phrased as "look here", not "confirmed".
 
-If query parameters exist:
-- Injects XSS payloads into parameters
-- Compares baseline vs injected response
-- Flags potential reflections
+```
+python3 scanner.py -u "https://host/search?q=test&next=/home"
+python3 scanner.py -l urls.txt -o findings.json
+python3 scanner.py -u https://self-signed.local/ -k     # skip TLS verification
+```
 
-⚠️ This does NOT confirm exploitability.
-Manual validation is required.
+Give it a URL that already has a query string - most of the interesting checks
+need a parameter to work with.
 
----
-# 3️⃣ Basic SQL Injection (Error-Based Detection)
-Appends SQL payloads to query parameters
-Detects common database error patterns:
-- MySQL
-- PostgreSQL
-- MSSQL
-- Oracle
-- SQLite
+## What it tests
 
-Only error-based patterns are checked.
+- **Reflected XSS** - drops a marker carrying `< > " '` into each parameter and
+  reports whether it came back encoded or raw, and roughly where it landed
+  (inside `<script>`, an attribute, or plain HTML).
+- **Error-based SQLi** - appends a quote and watches for database errors (MySQL,
+  Postgres, MSSQL, Oracle, SQLite) that weren't in the clean response.
+- **Open redirect** - for redirect-looking parameters, checks whether an
+  off-site `Location` comes back.
+- **CORS** - sends `Origin: https://evil.example` and sees whether it's
+  reflected, especially alongside `Allow-Credentials: true`.
+- **Cookies** - flags `Set-Cookie` missing `HttpOnly` / `Secure` / `SameSite`.
+- **Security headers** - CSP, X-Content-Type-Options, X-Frame-Options,
+  Referrer-Policy, HSTS on HTTPS.
+- **Exposed files** - `.env`, `.git/config`, backups, `server-status`,
+  `security.txt` and the like, checked in parallel.
+- **Directory listing** and versions leaking from `Server` / `X-Powered-By`.
 
----
-# 4️⃣ Sensitive Path Exposure
-Attempts to access common sensitive endpoints:
-- /.env
-- /.git/config
-- /admin
-- /phpinfo.php
-- /server-status
-- /robots.txt
-- /.well-known/security.txt
+Results print worst first. `-o` writes JSON as well. Exit status is 2 for a
+high finding, 1 for medium, 0 otherwise.
 
-Accessible sensitive resources are reported.
+```
+# http://127.0.0.1:8000/search?q=test
+  [high  ] parameter 'q' reflected without encoding (html text)
+  [medium] no Content-Security-Policy
+  [low   ] cookie sid missing HttpOnly, SameSite
+  [high  ] accessible: /.git/config
+```
 
----
+## Scope and manners
 
-🔒 Ethical Use
-Only scan:
-- Applications you own.
-- Applications you have explicit written authorization to test.
-- Bug bounty programs that allow automated testing.
-- Never test production systems without permission.
+Only point it at hosts you own or are authorised to test. It sends a small,
+fixed set of GET probes - nothing that writes or deletes - but it is active
+traffic, so treat it like any other scanner.
+
+## Tests
+
+```
+python3 -m unittest discover -s tests -v
+```
+
+The suite stands up a deliberately-broken HTTP server on localhost and checks
+that each probe fires (and that a well-configured server stays quiet). No
+external host is touched.

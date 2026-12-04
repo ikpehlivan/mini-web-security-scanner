@@ -1,266 +1,366 @@
 #!/usr/bin/env python3
+# mini-web-security-scanner
+#
+# A light, dependency-free web checker. Point it at a URL (ideally one with a
+# query string) and it looks for the things that are quick to test from the
+# outside: reflected XSS, error-based SQLi, open redirects, sloppy CORS, weak
+# cookie flags, missing security headers and a handful of exposed files.
+#
+# It is deliberately small and noisy-on-purpose: everything it reports still
+# wants a human to confirm. GET requests only, nothing destructive.
+
 import argparse
+import concurrent.futures as cf
 import json
 import re
+import ssl
 import sys
 import time
-from dataclasses import dataclass, asdict
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+import urllib.error
+import urllib.request
+from collections import namedtuple
+from http.cookies import SimpleCookie
 from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
 
-import requests
+Issue = namedtuple("Issue", "severity kind title evidence url")
 
-DEFAULT_TIMEOUT = 10
-UA = "mini-web-scanner/1.0 (+github.com/ikpehlivan)"
-ERROR_PATTERNS = [
-    r"SQL syntax.*MySQL",
-    r"Warning.*mysql_",
-    r"valid MySQL result",
-    r"PostgreSQL.*ERROR",
-    r"Warning.*\Wpg_",
-    r"SQLite/JDBCDriver",
-    r"SQLite.Exception",
-    r"System\.Data\.SqlClient\.",
-    r"Unclosed quotation mark after the character string",
-    r"Microsoft OLE DB Provider for SQL Server",
-    r"ORA-\d{5}",
+RANK = {"high": 0, "medium": 1, "low": 2, "info": 3}
+TIMEOUT = 12
+UA = "mini-web-security-scanner"
+
+DB_ERRORS = [
+    r"SQL syntax.*?MySQL", r"Warning.*?\bmysqli?_", r"valid MySQL result",
+    r"PostgreSQL.*?ERROR", r"\bpg_query\(\)", r"SQLite3?::", r"SQLiteException",
+    r"System\.Data\.SQLite", r"System\.Data\.SqlClient", r"ORA-\d{5}",
+    r"Microsoft OLE DB Provider", r"Unclosed quotation mark", r"quoted string not properly terminated",
 ]
+DB_RX = [re.compile(p, re.I | re.S) for p in DB_ERRORS]
 
-REDACT_HEADERS = {"authorization", "cookie", "set-cookie"}
-
-SEC_HEADERS = {
-    "content-security-policy": "Missing CSP (consider a baseline policy)",
-    "x-content-type-options": "Missing X-Content-Type-Options (set to nosniff)",
-    "x-frame-options": "Missing X-Frame-Options (DENY/SAMEORIGIN) or use CSP frame-ancestors",
-    "referrer-policy": "Missing Referrer-Policy",
-    "permissions-policy": "Missing Permissions-Policy",
-    "strict-transport-security": "Missing HSTS (only for HTTPS)",
+SECURITY_HEADERS = {
+    "content-security-policy": ("medium", "no Content-Security-Policy"),
+    "x-content-type-options": ("low", "no X-Content-Type-Options: nosniff"),
+    "x-frame-options": ("low", "no X-Frame-Options (clickjacking, unless CSP frame-ancestors)"),
+    "referrer-policy": ("low", "no Referrer-Policy"),
+    "strict-transport-security": ("medium", "no HSTS on an HTTPS site"),
 }
 
-SENSITIVE_PATHS = [
-    "/.env", "/.git/config", "/robots.txt", "/sitemap.xml",
-    "/admin", "/phpinfo.php", "/server-status", "/.well-known/security.txt"
+REDIRECT_PARAMS = ("redirect", "redirect_uri", "url", "next", "return", "returnurl",
+                   "return_to", "dest", "destination", "continue", "goto", "to")
+
+EXPOSED_PATHS = [
+    ("/.env", "high"), ("/.git/config", "high"), ("/.git/HEAD", "high"),
+    ("/.svn/entries", "medium"), ("/config.php.bak", "high"), ("/backup.zip", "medium"),
+    ("/.DS_Store", "low"), ("/phpinfo.php", "medium"), ("/server-status", "medium"),
+    ("/.well-known/security.txt", "info"), ("/robots.txt", "info"),
 ]
 
-@dataclass
-class Finding:
-    type: str
-    severity: str
-    title: str
-    evidence: str
-    url: str
-    extra: Optional[Dict] = None
+MARKER = "zqx9"
+Resp = namedtuple("Resp", "status headers body url")
 
-def normalize_url(u: str) -> str:
-    if not u.startswith(("http://", "https://")):
-        u = "https://" + u
-    p = urlparse(u)
-    # drop fragments
-    return urlunparse((p.scheme, p.netloc, p.path or "/", p.params, p.query, ""))
 
-def load_payloads(path: str) -> List[str]:
-    p = Path(path)
-    if not p.exists():
-        return []
-    return [line.strip() for line in p.read_text(encoding="utf-8").splitlines() if line.strip() and not line.strip().startswith("#")]
+# --------------------------------------------------------------------------- #
+# http
+# --------------------------------------------------------------------------- #
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # turn a 3xx into an HTTPError so the caller can read Location itself
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
 
-def safe_headers(h: Dict[str, str]) -> Dict[str, str]:
+
+def _opener(verify_tls=True):
+    ctx = None
+    if not verify_tls:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=ctx))
+
+
+def _headers_to_dict(hdrs):
     out = {}
-    for k, v in h.items():
-        if k.lower() in REDACT_HEADERS:
-            out[k] = "***redacted***"
-        else:
-            out[k] = v
+    for k, v in hdrs.items():
+        out.setdefault(k.lower(), v)
     return out
 
-def req(session: requests.Session, method: str, url: str, **kwargs) -> Tuple[Optional[requests.Response], Optional[str]]:
+
+def fetch(opener, url, extra_headers=None):
+    req = urllib.request.Request(url, headers={"User-Agent": UA}, method="GET")
+    for k, v in (extra_headers or {}).items():
+        req.add_header(k, v)
     try:
-        r = session.request(method, url, timeout=DEFAULT_TIMEOUT, allow_redirects=True, **kwargs)
-        return r, None
-    except requests.RequestException as e:
-        return None, str(e)
+        r = opener.open(req, timeout=TIMEOUT)
+        raw = r.read(300000)
+        resp = Resp(getattr(r, "status", r.getcode()), r.headers,
+                    raw.decode("utf-8", "replace"), r.geturl())
+        r.close()
+        return resp
+    except urllib.error.HTTPError as e:
+        body = b""
+        try:
+            body = e.read(300000)
+        except Exception:
+            pass
+        finally:
+            e.close()
+        return Resp(e.code, e.headers, body.decode("utf-8", "replace"), url)
+    except (urllib.error.URLError, ConnectionError, TimeoutError, ssl.SSLError, ValueError):
+        return None
 
-def check_security_headers(url: str, r: requests.Response) -> List[Finding]:
-    findings = []
-    headers = {k.lower(): v for k, v in r.headers.items()}
-    for hk, msg in SEC_HEADERS.items():
-        if hk not in headers:
-            # HSTS only meaningful on HTTPS
-            if hk == "strict-transport-security" and urlparse(url).scheme != "https":
-                continue
-            findings.append(Finding(
-                type="misconfig",
-                severity="low",
-                title=f"Missing security header: {hk}",
-                evidence=msg,
-                url=url,
-                extra={"response_headers": safe_headers(dict(r.headers))}
-            ))
-    return findings
 
-def mutate_query(url: str, new_params: Dict[str, str]) -> str:
+# --------------------------------------------------------------------------- #
+# url helpers
+# --------------------------------------------------------------------------- #
+def normalize(u):
+    if not u.startswith(("http://", "https://")):
+        u = "http://" + u
+    p = urlparse(u)
+    return urlunparse((p.scheme, p.netloc, p.path or "/", "", p.query, ""))
+
+
+def with_param(url, key, value):
     p = urlparse(url)
-    q = parse_qsl(p.query, keep_blank_values=True)
-    qd = dict(q)
-    qd.update(new_params)
-    new_q = urlencode(list(qd.items()), doseq=True)
-    return urlunparse((p.scheme, p.netloc, p.path, p.params, new_q, ""))
+    q = dict(parse_qsl(p.query, keep_blank_values=True))
+    q[key] = value
+    return urlunparse((p.scheme, p.netloc, p.path, p.params, urlencode(q), ""))
 
-def check_reflected_xss(session: requests.Session, url: str, xss_payloads: List[str]) -> List[Finding]:
+
+def root_of(url):
     p = urlparse(url)
-    if not p.query:
-        return []
+    return urlunparse((p.scheme, p.netloc, "", "", "", ""))
 
-    findings = []
-    baseline_r, err = req(session, "GET", url, headers={"User-Agent": UA})
-    if err or baseline_r is None:
-        return [Finding("error", "info", "Request failed", err or "unknown", url)]
 
-    baseline_body = baseline_r.text[:200000]  # cap
-    params = dict(parse_qsl(p.query, keep_blank_values=True))
-
-    for k in list(params.keys())[:8]:  # keep it quick
-        for payload in xss_payloads[:8]:
-            test_url = mutate_query(url, {k: payload})
-            r, err = req(session, "GET", test_url, headers={"User-Agent": UA})
-            if err or r is None:
-                continue
-            body = r.text[:200000]
-            # Heuristic: payload reflected and not in baseline
-            if payload in body and payload not in baseline_body:
-                findings.append(Finding(
-                    type="xss",
-                    severity="medium",
-                    title="Possible reflected XSS",
-                    evidence=f"Parameter '{k}' reflected payload.",
-                    url=test_url,
-                    extra={"param": k, "payload": payload}
-                ))
-                break
-        if findings:
-            break
-    return findings
-
-def check_sqli_errors(session: requests.Session, url: str, sqli_payloads: List[str]) -> List[Finding]:
-    p = urlparse(url)
-    if not p.query:
-        return []
-
-    findings = []
-    baseline_r, err = req(session, "GET", url, headers={"User-Agent": UA})
-    if err or baseline_r is None:
-        return [Finding("error", "info", "Request failed", err or "unknown", url)]
-    baseline = baseline_r.text[:200000]
-
-    params = dict(parse_qsl(p.query, keep_blank_values=True))
-    regexes = [re.compile(pat, re.IGNORECASE) for pat in ERROR_PATTERNS]
-
-    for k in list(params.keys())[:8]:
-        for payload in sqli_payloads[:8]:
-            test_url = mutate_query(url, {k: params.get(k, "") + payload})
-            r, err = req(session, "GET", test_url, headers={"User-Agent": UA})
-            if err or r is None:
-                continue
-            body = r.text[:200000]
-            if body == baseline:
-                continue
-            if any(rx.search(body) for rx in regexes):
-                findings.append(Finding(
-                    type="sqli",
-                    severity="medium",
-                    title="Possible SQL injection (error-based)",
-                    evidence=f"DB error pattern detected after injecting into '{k}'.",
-                    url=test_url,
-                    extra={"param": k, "payload": payload}
-                ))
-                break
-        if findings:
-            break
-    return findings
-
-def check_sensitive_paths(session: requests.Session, base_url: str) -> List[Finding]:
-    findings = []
-    p = urlparse(base_url)
-    root = urlunparse((p.scheme, p.netloc, "", "", "", ""))
-    for path in SENSITIVE_PATHS:
-        u = root + path
-        r, err = req(session, "GET", u, headers={"User-Agent": UA})
-        if err or r is None:
+# --------------------------------------------------------------------------- #
+# checks
+# --------------------------------------------------------------------------- #
+def check_headers(resp, url, issues):
+    h = _headers_to_dict(resp.headers)
+    https = url.startswith("https://")
+    for name, (sev, msg) in SECURITY_HEADERS.items():
+        if name == "strict-transport-security" and not https:
             continue
-        if r.status_code in (200, 206):
-            snippet = (r.text or "")[:200].replace("\n", "\\n")
-            findings.append(Finding(
-                type="exposure",
-                severity="high" if path in ("/.env", "/.git/config") else "low",
-                title=f"Sensitive path accessible: {path}",
-                evidence=f"HTTP {r.status_code} response. Snippet: {snippet}",
-                url=u
-            ))
-    return findings
+        if name not in h:
+            issues.append(Issue(sev, "headers", msg, "", url))
+    server = h.get("server") or h.get("x-powered-by")
+    if server and re.search(r"\d", server):
+        issues.append(Issue("low", "headers", "version disclosed in response headers",
+                             server, url))
 
-def scan_one(url: str, xss_payloads: List[str], sqli_payloads: List[str]) -> Dict:
-    session = requests.Session()
-    session.verify = True  # keep safe default
-    session.headers.update({"User-Agent": UA})
 
-    results = {
-        "target": url,
-        "timestamp": int(time.time()),
-        "findings": [],
-        "meta": {"note": "Heuristic scanner. Validate findings manually."}
-    }
+def check_cookies(resp, url, issues):
+    raw = resp.headers.get_all("Set-Cookie") if hasattr(resp.headers, "get_all") else None
+    for sc in raw or []:
+        c = SimpleCookie()
+        try:
+            c.load(sc)
+        except Exception:
+            continue
+        for name, morsel in c.items():
+            low = sc.lower()
+            missing = []
+            if "httponly" not in low:
+                missing.append("HttpOnly")
+            if url.startswith("https://") and "secure" not in low:
+                missing.append("Secure")
+            if "samesite" not in low:
+                missing.append("SameSite")
+            if missing:
+                issues.append(Issue("low", "cookie",
+                                    "cookie %s missing %s" % (name, ", ".join(missing)),
+                                    sc[:120], url))
 
-    r, err = req(session, "GET", url)
-    if err or r is None:
-        results["findings"].append(asdict(Finding("error", "info", "Request failed", err or "unknown", url)))
-        return results
 
-    findings: List[Finding] = []
-    findings += check_security_headers(url, r)
-    findings += check_reflected_xss(session, url, xss_payloads)
-    findings += check_sqli_errors(session, url, sqli_payloads)
-    findings += check_sensitive_paths(session, url)
+def check_reflected_xss(opener, url, issues):
+    p = urlparse(url)
+    params = dict(parse_qsl(p.query, keep_blank_values=True))
+    if not params:
+        return
+    base = fetch(opener, url)
+    base_body = base.body if base else ""
+    for key in list(params)[:12]:
+        probe = "%s<svg/onload=1>'\"%s" % (MARKER, MARKER)
+        r = fetch(opener, with_param(url, key, probe))
+        if not r or probe not in r.body and ("%s<svg/onload=1>" % MARKER) not in r.body:
+            continue
+        unescaped = ("%s<svg/onload=1>" % MARKER) in r.body
+        ctx = _context_of(r.body, MARKER)
+        if unescaped:
+            issues.append(Issue("high", "xss",
+                                "parameter %r reflected without encoding (%s)" % (key, ctx),
+                                probe, with_param(url, key, probe)))
+        elif MARKER in r.body and MARKER not in base_body:
+            issues.append(Issue("medium", "xss",
+                                "parameter %r reflected (encoded; context: %s)" % (key, ctx),
+                                probe, with_param(url, key, probe)))
 
-    results["findings"] = [asdict(f) for f in findings]
-    return results
 
-def parse_args():
-    ap = argparse.ArgumentParser(description="Mini Web Security Scanner (headers, reflected XSS, basic SQLi, sensitive paths)")
-    ap.add_argument("-u", "--url", help="Target URL (with optional query string)")
-    ap.add_argument("-l", "--list", help="File with target URLs (one per line)")
-    ap.add_argument("-o", "--out", default="report.json", help="Output JSON report file")
-    ap.add_argument("--xss", default="payloads/xss.txt", help="XSS payload file")
-    ap.add_argument("--sqli", default="payloads/sqli.txt", help="SQLi payload file")
-    return ap.parse_args()
+def _context_of(body, marker):
+    i = body.find(marker)
+    if i < 0:
+        return "unknown"
+    before = body[max(0, i - 200):i]
+    after = body[i:i + 60]
+    if before.rfind("<script") > before.rfind("</script"):
+        return "inside <script>"
+    if re.search(r"=\s*['\"][^'\"]*$", before):
+        return "html attribute"
+    if "<" in after or ">" in before[-1:]:
+        return "html text"
+    return "html body"
 
-def main():
-    args = parse_args()
+
+def check_sqli(opener, url, issues):
+    p = urlparse(url)
+    params = dict(parse_qsl(p.query, keep_blank_values=True))
+    if not params:
+        return
+    base = fetch(opener, url)
+    base_body = base.body if base else ""
+    for key in list(params)[:12]:
+        r = fetch(opener, with_param(url, key, params[key] + "'"))
+        if not r:
+            continue
+        for rx in DB_RX:
+            if rx.search(r.body) and not rx.search(base_body):
+                issues.append(Issue("high", "sqli",
+                                    "parameter %r triggers a database error" % key,
+                                    rx.pattern, with_param(url, key, params[key] + "'")))
+                break
+
+
+def check_open_redirect(opener, url, issues):
+    p = urlparse(url)
+    params = dict(parse_qsl(p.query, keep_blank_values=True))
+    targets = [k for k in params if k.lower() in REDIRECT_PARAMS] or \
+              ([list(params)[0]] if params else [])
+    for key in targets:
+        for payload in ("http://evil.example/x", "//evil.example/x"):
+            r = fetch(opener, with_param(url, key, payload))
+            if not r:
+                continue
+            loc = _headers_to_dict(r.headers).get("location", "")
+            if r.status in (301, 302, 303, 307, 308) and "evil.example" in loc:
+                issues.append(Issue("high", "open-redirect",
+                                    "parameter %r redirects off-site" % key,
+                                    "Location: " + loc, with_param(url, key, payload)))
+                return
+
+
+def check_cors(opener, url, issues):
+    evil = "https://evil.example"
+    r = fetch(opener, url, {"Origin": evil})
+    if not r:
+        return
+    h = _headers_to_dict(r.headers)
+    acao = h.get("access-control-allow-origin", "")
+    acac = h.get("access-control-allow-credentials", "").lower() == "true"
+    if acao == evil and acac:
+        issues.append(Issue("high", "cors", "origin reflected with credentials allowed",
+                            "ACAO: %s / ACAC: true" % acao, url))
+    elif acao == evil:
+        issues.append(Issue("medium", "cors", "arbitrary origin reflected", "ACAO: " + acao, url))
+    elif acao == "*" and acac:
+        issues.append(Issue("medium", "cors", "wildcard origin with credentials", "", url))
+
+
+def check_exposed(opener, url, issues):
+    root = root_of(url)
+
+    def probe(entry):
+        path, sev = entry
+        r = fetch(opener, root + path)
+        if r and r.status == 200 and r.body.strip():
+            if path == "/robots.txt" and "Disallow" not in r.body:
+                return None
+            snippet = r.body.strip().replace("\n", " ")[:80]
+            return Issue(sev, "exposure", "accessible: " + path, snippet, root + path)
+        return None
+
+    with cf.ThreadPoolExecutor(max_workers=8) as pool:
+        for res in pool.map(probe, EXPOSED_PATHS):
+            if res:
+                issues.append(res)
+
+
+def check_dir_listing(opener, url, issues):
+    r = fetch(opener, url)
+    if r and re.search(r"<title>\s*Index of /|Directory listing for", r.body, re.I):
+        issues.append(Issue("low", "exposure", "directory listing enabled", "", url))
+
+
+# --------------------------------------------------------------------------- #
+# driver
+# --------------------------------------------------------------------------- #
+def scan(url, verify_tls=True):
+    opener = _opener(verify_tls)
+    issues = []
+    base = fetch(opener, url)
+    if base is None:
+        return [Issue("info", "error", "target did not respond", "", url)]
+    check_headers(base, url, issues)
+    check_cookies(base, url, issues)
+    check_dir_listing(opener, url, issues)
+    check_reflected_xss(opener, url, issues)
+    check_sqli(opener, url, issues)
+    check_open_redirect(opener, url, issues)
+    check_cors(opener, url, issues)
+    check_exposed(opener, url, issues)
+    issues.sort(key=lambda i: RANK.get(i.severity, 9))
+    return issues
+
+
+def paint(sev, s):
+    if not sys.stdout.isatty():
+        return s
+    return "\033[%sm%s\033[0m" % (
+        {"high": "1;31", "medium": "1;33", "low": "1;34", "info": "0;90"}.get(sev, "0"), s)
+
+
+def print_report(url, issues):
+    print("\n# %s" % url)
+    if not issues or all(i.kind == "error" for i in issues):
+        print("  nothing jumped out")
+    for i in issues:
+        print("  %s %s" % (paint(i.severity, "[%-6s]" % i.severity), i.title))
+        if i.evidence:
+            print("          %s" % i.evidence[:100])
+        if i.url != url:
+            print("          %s" % i.url)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Small dependency-free web vulnerability checker.")
+    ap.add_argument("-u", "--url", help="target URL (query string recommended)")
+    ap.add_argument("-l", "--list", help="file of URLs, one per line")
+    ap.add_argument("-o", "--json", metavar="FILE", help="write results as JSON")
+    ap.add_argument("-k", "--insecure", action="store_true", help="skip TLS verification")
+    args = ap.parse_args(argv)
+
     targets = []
     if args.url:
-        targets.append(args.url.strip())
+        targets.append(args.url)
     if args.list:
-        p = Path(args.list)
-        targets += [line.strip() for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
-
+        with open(args.list, encoding="utf-8") as fh:
+            targets += [ln.strip() for ln in fh if ln.strip() and not ln.startswith("#")]
     if not targets:
-        print("Provide -u or -l", file=sys.stderr)
-        sys.exit(2)
+        ap.error("give me -u or -l")
 
-    targets = [normalize_url(t) for t in targets]
-    xss_payloads = load_payloads(args.xss)
-    sqli_payloads = load_payloads(args.sqli)
+    report = {}
+    worst = 9
+    for raw in targets[:50]:
+        url = normalize(raw)
+        issues = scan(url, verify_tls=not args.insecure)
+        print_report(url, issues)
+        report[url] = [i._asdict() for i in issues]
+        for i in issues:
+            worst = min(worst, RANK.get(i.severity, 9))
 
-    all_results = []
-    for t in targets[:20]:  # limit for 1-day project
-        res = scan_one(t, xss_payloads, sqli_payloads)
-        all_results.append(res)
-        # quick console summary
-        fcount = len(res.get("findings", []))
-        print(f"[+] {t} -> {fcount} finding(s)")
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as fh:
+            json.dump({"generated": int(time.time()), "results": report}, fh, indent=2)
+        print("\nwrote %s" % args.json)
 
-    Path(args.out).write_text(json.dumps(all_results, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"\nSaved report: {args.out}")
+    return 2 if worst == 0 else (1 if worst <= 1 else 0)
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
